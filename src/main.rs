@@ -1,4 +1,12 @@
-use std::{env, error::Error, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    env,
+    error::Error,
+    ffi::OsString,
+    fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use axum::{
     http::{header, HeaderValue},
@@ -9,6 +17,63 @@ use axum_server::tls_rustls::RustlsConfig;
 
 const INDEX: &str = include_str!("../index.html");
 const IMAGE: &[u8] = include_bytes!("../images.png");
+const LETS_ENCRYPT_LIVE: &str = "/etc/letsencrypt/live";
+
+fn certificate_paths(args: &[OsString], live_dir: &Path) -> Result<(PathBuf, PathBuf), io::Error> {
+    let cert_dir = match args {
+        [] => {
+            let entries = fs::read_dir(live_dir).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Cannot read {}: {error}. Obtain a Let's Encrypt certificate or provide PEM paths.",
+                        live_dir.display()
+                    ),
+                )
+            })?;
+            let mut directories = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    directories.push(entry.path());
+                }
+            }
+            match directories.len() {
+                0 => return Err(io::Error::other("No Let's Encrypt certificates found; obtain one or provide PEM paths.")),
+                1 => directories.remove(0),
+                _ => return Err(io::Error::other("Multiple Let's Encrypt certificates found; specify the certificate name as an argument.")),
+            }
+        }
+        [name] => {
+            let name = name.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Certificate name must be UTF-8.",
+                )
+            })?;
+            if name.is_empty()
+                || name.starts_with('.')
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid Let's Encrypt certificate name.",
+                ));
+            }
+            live_dir.join(name)
+        }
+        [cert, key] => return Ok((PathBuf::from(cert), PathBuf::from(key))),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: furarium [certificate-name | certificate-chain.pem private-key.pem]",
+            ))
+        }
+    };
+    Ok((cert_dir.join("fullchain.pem"), cert_dir.join("privkey.pem")))
+}
 
 fn app() -> Router {
     Router::new()
@@ -37,14 +102,17 @@ async fn index() -> ([(header::HeaderName, HeaderValue); 1], &'static str) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let args: Vec<_> = env::args_os().collect();
-    if args.len() != 3 {
-        return Err("Usage: furarium <certificate-chain.pem> <private-key.pem>".into());
-    }
-
-    let cert = PathBuf::from(&args[1]);
-    let key = PathBuf::from(&args[2]);
-    let config = RustlsConfig::from_pem_file(&cert, &key).await?;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (cert, key) = certificate_paths(&args, Path::new(LETS_ENCRYPT_LIVE))?;
+    let config = RustlsConfig::from_pem_file(&cert, &key)
+        .await
+        .map_err(|error| {
+            io::Error::other(format!(
+                "Cannot load TLS certificate {} and key {}: {error}",
+                cert.display(),
+                key.display()
+            ))
+        })?;
 
     let reload_config = config.clone();
     tokio::spawn(async move {
@@ -74,6 +142,29 @@ mod tests {
         http::{Request, StatusCode},
     };
     use tower::ServiceExt;
+
+    #[test]
+    fn discovers_and_selects_certificates() {
+        let live = tempfile::tempdir().unwrap();
+        assert!(certificate_paths(&[], live.path()).is_err());
+        let first = live.path().join("example.com");
+        fs::create_dir(&first).unwrap();
+        assert_eq!(
+            certificate_paths(&[], live.path()).unwrap(),
+            (first.join("fullchain.pem"), first.join("privkey.pem"))
+        );
+        fs::create_dir(live.path().join("other.com")).unwrap();
+        assert!(certificate_paths(&[], live.path()).is_err());
+        assert_eq!(
+            certificate_paths(&["example.com".into()], live.path()).unwrap(),
+            (first.join("fullchain.pem"), first.join("privkey.pem"))
+        );
+        assert!(certificate_paths(&["../other".into()], live.path()).is_err());
+        assert_eq!(
+            certificate_paths(&["cert.pem".into(), "key.pem".into()], live.path()).unwrap(),
+            (PathBuf::from("cert.pem"), PathBuf::from("key.pem"))
+        );
+    }
 
     #[tokio::test]
     async fn serves_site_assets_and_rejects_unknown_paths() {
