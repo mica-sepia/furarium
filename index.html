@@ -1,2 +1,27 @@
-<p>furarium</p>
-<img src="images.png" alt="fish">
+<style>
+  .rainbow-text {
+    background: linear-gradient(90deg, red, orange, yellow, green, blue, indigo, violet);
+    background-size: 200% auto;
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    animation: rainbow-shift 3s linear infinite;
+  }
+
+  @keyframes rainbow-shift {
+    to {
+      background-position: 200% center;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .rainbow-text {
+      animation: none;
+    }
+  }
+</style>
+<p class="rainbow-text">furarium</p>
+<a href="https://www.buzzfeed.com/borninchina/which-furry-friend-are-you">
+  <img src="images.png" alt="fish">
+</a>
